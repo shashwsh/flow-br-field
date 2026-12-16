@@ -202,9 +202,19 @@ def ensure_idf_ikat_service_set(control_plane_yaml):
   if has_idf_ikat_service_set(control_plane_yaml):
     return control_plane_yaml, False
   if ("tcp_ingress_watcher_configs:" not in control_plane_yaml or
-      "service_sets:" not in control_plane_yaml or
-      not control_plane_yaml.rstrip().endswith(
-          "common_cluster_config: *common_dns_config")):
+      "service_sets:" not in control_plane_yaml):
+    raise RuntimeError("SMSP iKat ConfigMap does not match the expected "
+                       "static service_sets layout")
+  # Insert before the trailing identity_echo block if present, otherwise append.
+  # Older charts end with common_cluster_config; newer ones have an extra
+  # identity_echo watcher after the tcp_ingress section.
+  marker = "  # Localhost-only identity echo"
+  if marker in control_plane_yaml:
+    idx = control_plane_yaml.index(marker)
+    return (control_plane_yaml[:idx].rstrip() + "\n" + IDF_IKAT_SERVICE_SET +
+            "\n" + control_plane_yaml[idx:], True)
+  if not control_plane_yaml.rstrip().endswith(
+      "common_cluster_config: *common_dns_config"):
     raise RuntimeError("SMSP iKat ConfigMap does not match the expected "
                        "static service_sets layout")
   return control_plane_yaml.rstrip() + "\n" + IDF_IKAT_SERVICE_SET, True
@@ -380,7 +390,14 @@ def create_parent_zk_paths(zk, path):
   parts = path.strip("/").split("/")
   for idx in range(1, len(parts)):
     ancestor = "/" + "/".join(parts[:idx])
-    if zk.create(ancestor, b"") is None and zk.error() != "node exists":
+    # /appliance/logical/flow_smsp/backup is both a parent of scheduler/*
+    # and the Atlas status JSON. Creating it as b"" makes Atlas json.loads
+    # fail with "Expecting value: line 1 column 1". Seed a disabled object.
+    if ancestor == "/appliance/logical/flow_smsp/backup":
+      initial = b'{"enabled":false,"version":1,"source":"script"}'
+    else:
+      initial = b""
+    if zk.create(ancestor, initial) is None and zk.error() != "node exists":
       raise RuntimeError("failed to create ZK path %s: %s"
                          % (ancestor, zk.error()))
 
@@ -410,10 +427,13 @@ def zk_set(zk, path, value):
 # --------------------------------------------------------------------------- #
 # Backup status in PC ZK (read by PC Atlas to raise backup alerts)
 # --------------------------------------------------------------------------- #
-# Contract with atlas/flow_smsp/field_br.py; keep field names in sync.
-FIELD_BR_ZK_PATH = "/appliance/logical/flow_smsp/field_br"
-FIELD_BR_TIMER_ZK_DIR = FIELD_BR_ZK_PATH + "/timer"
-FIELD_BR_STATUS_VERSION = 1
+# Contract with atlas/flow_smsp/backup_status.py; keep field names in sync.
+# The node is shared with the product backup feature; "source" says who runs
+# the backups.
+BACKUP_STATUS_ZK_PATH = "/appliance/logical/flow_smsp/backup"
+BACKUP_SCHEDULER_ZK_DIR = BACKUP_STATUS_ZK_PATH + "/scheduler"
+BACKUP_SOURCE = "script"
+BACKUP_STATUS_VERSION = 1
 SCRIPT_VERSION = "1.1"
 
 ERR_BACKUP_FAILED = "BACKUP_FAILED"
@@ -538,7 +558,7 @@ def read_zk_json(zk, path):
   return json.loads(raw.decode("utf-8"))
 
 
-def update_field_br_status(mutate, create=False):
+def update_backup_status(mutate, create=False):
   """Read-modify-write the status node with mutate(status) -> None.
 
   Without create=True a missing node is left alone: backups run before
@@ -548,14 +568,14 @@ def update_field_br_status(mutate, create=False):
   """
   zk = connect_pc_zk()
   try:
-    status = read_zk_json(zk, FIELD_BR_ZK_PATH)
+    status = read_zk_json(zk, BACKUP_STATUS_ZK_PATH)
     if status is None:
       if not create:
         return False
       status = {}
     mutate(status)
-    status["version"] = FIELD_BR_STATUS_VERSION
-    zk_set(zk, FIELD_BR_ZK_PATH,
+    status["version"] = BACKUP_STATUS_VERSION
+    zk_set(zk, BACKUP_STATUS_ZK_PATH,
            json.dumps(status, sort_keys=True).encode("utf-8"))
     return True
   finally:
@@ -565,7 +585,7 @@ def update_field_br_status(mutate, create=False):
 def report_status(mutate, what):
   """Best-effort status write; a ZK problem must not fail the backup."""
   try:
-    update_field_br_status(mutate)
+    update_backup_status(mutate)
   except Exception as ex:
     print("[status] WARN: could not record %s in PC ZK: %s" % (what, ex))
 
@@ -1024,29 +1044,32 @@ def check_manifest_versions(args):
 def cmd_zk_status(args):
   zk = connect_pc_zk()
   try:
-    status = read_zk_json(zk, FIELD_BR_ZK_PATH)
-    timers = {}
-    for node in (zk.list(FIELD_BR_TIMER_ZK_DIR) or []):
-      timers[node] = read_zk_json(zk, "%s/%s" % (FIELD_BR_TIMER_ZK_DIR, node))
+    status = read_zk_json(zk, BACKUP_STATUS_ZK_PATH)
+    schedulers = {}
+    for node in (zk.list(BACKUP_SCHEDULER_ZK_DIR) or []):
+      schedulers[node] = read_zk_json(
+          zk, "%s/%s" % (BACKUP_SCHEDULER_ZK_DIR, node))
   finally:
     zk.close()
   # ZK stores usecs for Atlas; print sibling *_utc fields for operators.
-  print(json.dumps(with_human_times({"status": status, "timers": timers}),
-                   indent=2, sort_keys=True))
+  print(json.dumps(
+      with_human_times({"status": status, "schedulers": schedulers}),
+      indent=2, sort_keys=True))
   return 0
 
 
 def cmd_zk_init(args):
   def mutate(status):
     status["enabled"] = True
+    status["source"] = BACKUP_SOURCE
     status["install_path"] = args.install_path
     status["backup_node_ip"] = args.backup_node_ip
     status["interval_secs"] = args.interval_secs
     status.setdefault("installed_usecs", now_usecs())
     status.setdefault("consecutive_failures", 0)
-  update_field_br_status(mutate, create=True)
+  update_backup_status(mutate, create=True)
   print("[status] %s: enabled, backup node %s, interval %ds (%s)"
-        % (FIELD_BR_ZK_PATH, args.backup_node_ip, args.interval_secs,
+        % (BACKUP_STATUS_ZK_PATH, args.backup_node_ip, args.interval_secs,
            format_usecs_utc(now_usecs())))
   return 0
 
@@ -1054,10 +1077,10 @@ def cmd_zk_init(args):
 def cmd_zk_disable(args):
   def mutate(status):
     status["enabled"] = False
-  if update_field_br_status(mutate):
-    print("[status] %s: disabled" % FIELD_BR_ZK_PATH)
+  if update_backup_status(mutate):
+    print("[status] %s: disabled" % BACKUP_STATUS_ZK_PATH)
   else:
-    print("[status] %s: not present" % FIELD_BR_ZK_PATH)
+    print("[status] %s: not present" % BACKUP_STATUS_ZK_PATH)
   return 0
 
 
@@ -1072,7 +1095,7 @@ def cmd_zk_timer(args):
                "detail": short_error(args.detail or "")}
   zk = connect_pc_zk()
   try:
-    zk_set(zk, "%s/%s" % (FIELD_BR_TIMER_ZK_DIR, args.node_ip),
+    zk_set(zk, "%s/%s" % (BACKUP_SCHEDULER_ZK_DIR, args.node_ip),
            json.dumps(heartbeat, sort_keys=True).encode("utf-8"))
   finally:
     zk.close()

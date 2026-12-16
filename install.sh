@@ -262,7 +262,7 @@ Install complete.
   DR steps: flow-br recover-help
 
 After a PC upgrade atlas re-installs the timer from $DEST/systemd
-(state in PC ZK /appliance/logical/flow_smsp/field_br). To check:
+(state in PC ZK /appliance/logical/flow_smsp/backup). To check:
   flow-br status
 Stop backups:  flow-br disable
 

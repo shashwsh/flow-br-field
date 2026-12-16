@@ -80,9 +80,12 @@ cmd_status() {
   echo "backup node:   ${BACKUP_NODE_IP:-unset} (this PCVM: $(local_ip || echo unknown))"
   echo
   # Refresh next_fire from live systemd so status never shows a past elapse.
+  # When units are missing (e.g. after a PC upgrade wiped /etc), still write
+  # healthy=false so Atlas can raise TIMER_NOT_ARMED instead of trusting a
+  # stale heartbeat left from before the wipe.
   if timer_healthy; then
     write_timer_heartbeat 1 refreshed
-  elif [[ -f "$UNIT_DIR/flow-br-backup.timer" ]]; then
+  else
     write_timer_heartbeat 0 "timer not active"
   fi
   echo "status in PC ZK (read by atlas for alerts):"
@@ -163,7 +166,7 @@ write_timer_heartbeat() {
   [[ "$healthy" == 1 ]] && args+=(--healthy)
   [[ -n "$next_secs" ]] && args+=(--next-fire-usecs "$((next_secs * 1000000))")
   run_py "${args[@]}" >/dev/null 2>&1 \
-    || echo "flow-br: WARN could not write timer heartbeat to PC ZK" >&2
+    || echo "flow-br: WARN could not write scheduler heartbeat to PC ZK" >&2
 }
 
 timer_fail() {
